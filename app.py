@@ -1,7 +1,9 @@
-from flask import Flask, render_template, request, jsonify, send_file, make_response
-import pymysql
+from flask import Flask, render_template, request, jsonify, send_file, make_response, session
+import sqlite3
 import os
+from functools import wraps
 from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
 from xhtml2pdf import pisa
 from io import BytesIO
 from datetime import datetime
@@ -11,16 +13,108 @@ from datetime import datetime, timedelta
 
 app = Flask(__name__)
 
+# ---- SECRET KEY (WAJIB diganti / diisi lewat environment variable saat deploy) ----
+# Saat development lokal, kalau SECRET_KEY belum di-set, dipakai nilai default di bawah.
+# Saat deploy ke PythonAnywhere, WAJIB set SECRET_KEY di tab Web > Environment variables
+# supaya session login tidak bisa dipalsukan orang lain.
+app.secret_key = os.environ.get('SECRET_KEY', 'ganti-nilai-ini-sebelum-deploy-ke-produksi')
+
+# ---- KONEKSI DATABASE (SQLite - file tunggal, cocok buat PythonAnywhere free plan) ----
+# Lokasi file .db bisa diatur lewat environment variable DB_PATH kalau perlu,
+# defaultnya nempel di folder yang sama dengan app.py supaya jalan tanpa setup apa pun.
+DB_PATH = os.environ.get('DB_PATH', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sisko.db'))
+
+def dict_factory(cursor, row):
+    # Bikin baris hasil query jadi dict biasa (bisa diubah isinya),
+    # supaya kode lain yang sudah ada (s['tgl_lahir'] = ...) tetap jalan tanpa diubah.
+    columns = [col[0] for col in cursor.description]
+    return {key: value for key, value in zip(columns, row)}
+
 def get_db_connection():
-    connection = pymysql.connect(
-        host='localhost',
-        port=8111,
-        user='root',
-        password='',
-        database='db_sisko',
-        cursorclass=pymysql.cursors.DictCursor
-    )
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = dict_factory
     return connection
+
+def init_db():
+    # Membuat tabel kalau belum ada. Aman dipanggil berkali-kali (IF NOT EXISTS).
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            role TEXT DEFAULT 'admin',
+            nisn TEXT,
+            nama_lengkap TEXT,
+            failed_attempts INTEGER DEFAULT 0,
+            locked_until TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS data_siswa (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nama TEXT NOT NULL,
+            nisn TEXT UNIQUE NOT NULL,
+            jk TEXT DEFAULT 'L',
+            tgl_lahir TEXT,
+            nama_ayah TEXT,
+            nama_ibu TEXT,
+            no_hp TEXT,
+            kelas TEXT,
+            jurusan TEXT,
+            alamat TEXT,
+            kode_pos TEXT,
+            foto_url TEXT,
+            timestamp TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS data_guru (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nip TEXT UNIQUE NOT NULL,
+            nama TEXT NOT NULL,
+            mapel TEXT,
+            kelas_ajar TEXT,
+            jurusan_ajar TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS config (
+            "key" TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# ---- HELPER: format tanggal dengan aman ----
+# SQLite nyimpen tanggal sebagai teks biasa, jadi kadang nilainya sudah
+# berupa teks 'YYYY-MM-DD' (bukan objek date/datetime kayak di MySQL).
+# Fungsi ini menangani dua-duanya biar nggak error pas format tampilan.
+def format_tgl(value, in_fmt, out_fmt):
+    if not value:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.strptime(value, in_fmt)
+        except ValueError:
+            return value
+    return value.strftime(out_fmt)
+
+# ---- DECORATOR: WAJIB LOGIN ----
+# Ditempel di setiap endpoint /api/... yang seharusnya cuma boleh diakses
+# setelah login. Kalau belum ada session login, request ditolak dengan 401
+# sebelum sempat menyentuh database sama sekali.
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not session.get('username'):
+            return jsonify({"success": False, "message": "Sesi Anda habis atau belum login. Silakan login kembali."}), 401
+        return f(*args, **kwargs)
+    return decorated
 
 @app.route('/')
 def home():
@@ -38,7 +132,7 @@ def login():
         cursor = conn.cursor()
 
         # Ambil data user berdasarkan username SAJA dulu (belum cek password)
-        cursor.execute("SELECT * FROM users WHERE username = %s", (username,))
+        cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
         user = cursor.fetchone()
 
         if not user:
@@ -47,7 +141,8 @@ def login():
 
         # ---- CEK APAKAH AKUN SEDANG TERKUNCI ----
         if user['locked_until']:
-            sisa_waktu = user['locked_until'] - datetime.now()
+            locked_until_dt = datetime.fromisoformat(user['locked_until'])
+            sisa_waktu = locked_until_dt - datetime.now()
             if sisa_waktu.total_seconds() > 0:
                 conn.close()
                 return jsonify({
@@ -57,20 +152,26 @@ def login():
             else:
                 # Waktu kunci sudah habis, reset otomatis
                 cursor.execute(
-                    "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE username = %s",
+                    "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE username = ?",
                     (username,)
                 )
                 conn.commit()
 
-        # ---- CEK PASSWORD ----
-        if user['password'] == password:
+        # ---- CEK PASSWORD (dibandingkan dalam bentuk hash, bukan teks polos) ----
+        if check_password_hash(user['password'], password):
             # Login berhasil, reset counter kegagalan
             cursor.execute(
-                "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE username = %s",
+                "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE username = ?",
                 (username,)
             )
             conn.commit()
             conn.close()
+
+            # Simpan status login di session (disimpan server-side, ditandai lewat cookie).
+            # Endpoint /api/... lain akan mengecek session ini lewat @login_required.
+            session.clear()
+            session['username'] = user['username']
+            session['role'] = user['role']
 
             return jsonify({
                 "success": True,
@@ -85,9 +186,9 @@ def login():
 
             if percobaan_baru >= 3:
                 # Kunci akun selama 1 hari (24 jam) dari sekarang
-                waktu_buka = datetime.now() + timedelta(days=1)
+                waktu_buka = (datetime.now() + timedelta(days=1)).isoformat()
                 cursor.execute(
-                    "UPDATE users SET failed_attempts = %s, locked_until = %s WHERE username = %s",
+                    "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE username = ?",
                     (percobaan_baru, waktu_buka, username)
                 )
                 conn.commit()
@@ -98,7 +199,7 @@ def login():
                 })
             else:
                 cursor.execute(
-                    "UPDATE users SET failed_attempts = %s WHERE username = %s",
+                    "UPDATE users SET failed_attempts = ? WHERE username = ?",
                     (percobaan_baru, username)
                 )
                 conn.commit()
@@ -111,9 +212,16 @@ def login():
 
     except Exception as e:
         return jsonify({"success": False, "message": str(e)})
-    
+
+# ---- API LOGOUT ----
+@app.route('/api/logout', methods=['POST'])
+def logout():
+    session.clear()
+    return jsonify({"success": True, "message": "Berhasil logout."})
+
 # ---- API: AMBIL SEMUA DATA SISWA ----
 @app.route('/api/siswa', methods=['GET'])
+@login_required
 def get_siswa():
     try:
         conn = get_db_connection()
@@ -124,9 +232,9 @@ def get_siswa():
 
         for s in siswa:
             if s['tgl_lahir']:
-                s['tgl_lahir'] = s['tgl_lahir'].strftime('%Y-%m-%d')
+                s['tgl_lahir'] = format_tgl(s['tgl_lahir'], '%Y-%m-%d', '%Y-%m-%d')
             if s['timestamp']:
-                s['timestamp'] = s['timestamp'].strftime('%d/%m/%Y %H:%M:%S')
+                s['timestamp'] = format_tgl(s['timestamp'], '%Y-%m-%d %H:%M:%S', '%d/%m/%Y %H:%M:%S')
 
         return jsonify({"success": True, "data": siswa})
     except Exception as e:
@@ -134,6 +242,7 @@ def get_siswa():
 
 # ---- API: TAMBAH SISWA BARU ----
 @app.route('/api/siswa', methods=['POST'])
+@login_required
 def add_siswa():
     data = request.get_json()
 
@@ -141,7 +250,7 @@ def add_siswa():
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        cursor.execute("SELECT id FROM data_siswa WHERE nisn = %s", (data.get('nisn'),))
+        cursor.execute("SELECT id FROM data_siswa WHERE nisn = ?", (data.get('nisn'),))
         if cursor.fetchone():
             conn.close()
             return jsonify({"success": False, "message": "NISN sudah terdaftar!"})
@@ -149,7 +258,7 @@ def add_siswa():
         cursor.execute("""
             INSERT INTO data_siswa
             (nama, nisn, jk, tgl_lahir, nama_ayah, nama_ibu, no_hp, kelas, jurusan, alamat, kode_pos)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data.get('nama'), data.get('nisn'), data.get('jk'),
             data.get('tglLahir') or None, data.get('namaAyah'), data.get('namaIbu'),
@@ -166,6 +275,7 @@ def add_siswa():
 
 # ---- API: EDIT DATA SISWA ----
 @app.route('/api/siswa/<nisn>', methods=['PUT'])
+@login_required
 def update_siswa(nisn):
     data = request.get_json()
 
@@ -175,10 +285,10 @@ def update_siswa(nisn):
 
         cursor.execute("""
             UPDATE data_siswa SET
-                nama = %s, jk = %s, tgl_lahir = %s, nama_ayah = %s,
-                nama_ibu = %s, no_hp = %s, kelas = %s, jurusan = %s,
-                alamat = %s, kode_pos = %s
-            WHERE nisn = %s
+                nama = ?, jk = ?, tgl_lahir = ?, nama_ayah = ?,
+                nama_ibu = ?, no_hp = ?, kelas = ?, jurusan = ?,
+                alamat = ?, kode_pos = ?
+            WHERE nisn = ?
         """, (
             data.get('nama'), data.get('jk'), data.get('tglLahir') or None,
             data.get('namaAyah'), data.get('namaIbu'), data.get('noHp'),
@@ -195,12 +305,13 @@ def update_siswa(nisn):
 
 # ---- API: HAPUS DATA SISWA ----
 @app.route('/api/siswa/<nisn>', methods=['DELETE'])
+@login_required
 def delete_siswa(nisn):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        cursor.execute("DELETE FROM data_siswa WHERE nisn = %s", (nisn,))
+        cursor.execute("DELETE FROM data_siswa WHERE nisn = ?", (nisn,))
         conn.commit()
         conn.close()
 
@@ -212,6 +323,7 @@ def delete_siswa(nisn):
 UPLOAD_FOLDER = os.path.join('static', 'uploads')
 
 @app.route('/api/siswa/<nisn>/foto', methods=['POST'])
+@login_required
 def upload_foto(nisn):
     try:
         if 'foto' not in request.files:
@@ -235,7 +347,7 @@ def upload_foto(nisn):
 
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("UPDATE data_siswa SET foto_url = %s WHERE nisn = %s", (foto_url, nisn))
+        cursor.execute("UPDATE data_siswa SET foto_url = ? WHERE nisn = ?", (foto_url, nisn))
         conn.commit()
         conn.close()
 
@@ -246,6 +358,7 @@ def upload_foto(nisn):
 
 # ---- API: EXPORT PDF DATA SISWA ----
 @app.route('/api/export/siswa/pdf', methods=['GET'])
+@login_required
 def export_siswa_pdf():
     try:
         kelas = request.args.get('kelas', 'all')
@@ -264,10 +377,10 @@ def export_siswa_pdf():
         params = []
 
         if kelas != 'all':
-            query += " AND kelas = %s"
+            query += " AND kelas = ?"
             params.append(kelas)
         if jurusan != 'all':
-            query += " AND jurusan = %s"
+            query += " AND jurusan = ?"
             params.append(jurusan)
 
         query += " ORDER BY nama ASC"
@@ -278,7 +391,7 @@ def export_siswa_pdf():
         # Format tanggal lahir supaya rapi tampil di PDF
         for s in siswa:
             if s['tgl_lahir']:
-                s['tgl_lahir'] = s['tgl_lahir'].strftime('%d-%m-%Y')
+                s['tgl_lahir'] = format_tgl(s['tgl_lahir'], '%Y-%m-%d', '%d-%m-%Y')
 
         # Bangun isi tabel HTML baris per baris
         rows_html = ""
@@ -381,6 +494,7 @@ def export_siswa_pdf():
     
 # ---- API: EXPORT EXCEL DATA SISWA ----
 @app.route('/api/export/siswa/excel', methods=['GET'])
+@login_required
 def export_siswa_excel():
     try:
         kelas = request.args.get('kelas', 'all')
@@ -397,10 +511,10 @@ def export_siswa_excel():
         query = "SELECT * FROM data_siswa WHERE 1=1"
         params = []
         if kelas != 'all':
-            query += " AND kelas = %s"
+            query += " AND kelas = ?"
             params.append(kelas)
         if jurusan != 'all':
-            query += " AND jurusan = %s"
+            query += " AND jurusan = ?"
             params.append(jurusan)
         query += " ORDER BY nama ASC"
 
@@ -450,7 +564,7 @@ def export_siswa_excel():
 
         # ---- ISI DATA ----
         for i, s in enumerate(siswa, start=1):
-            tgl_lahir = s['tgl_lahir'].strftime('%d-%m-%Y') if s['tgl_lahir'] else ''
+            tgl_lahir = format_tgl(s['tgl_lahir'], '%Y-%m-%d', '%d-%m-%Y') if s['tgl_lahir'] else ''
             ws.append([
                 i, s['nama'], s['nisn'], s['jk'], tgl_lahir,
                 s['nama_ayah'], s['nama_ibu'], s['no_hp'],
@@ -506,6 +620,7 @@ def export_siswa_excel():
 
 # ---- API: EXPORT PDF DATA GURU ----
 @app.route('/api/export/guru/pdf', methods=['GET'])
+@login_required
 def export_guru_pdf():
     try:
         conn = get_db_connection()
@@ -610,6 +725,7 @@ def export_guru_pdf():
 
 # ---- API: EXPORT EXCEL DATA GURU ----
 @app.route('/api/export/guru/excel', methods=['GET'])
+@login_required
 def export_guru_excel():
     try:
         conn = get_db_connection()
@@ -712,6 +828,7 @@ def export_guru_excel():
 
 # ---- API: AMBIL DATA GURU (untuk preview) ----
 @app.route('/api/guru', methods=['GET'])
+@login_required
 def get_guru():
     try:
         conn = get_db_connection()
@@ -725,6 +842,7 @@ def get_guru():
 
 # ---- API: TAMBAH GURU BARU ----
 @app.route('/api/guru', methods=['POST'])
+@login_required
 def add_guru():
     data = request.get_json()
 
@@ -732,14 +850,14 @@ def add_guru():
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        cursor.execute("SELECT id FROM data_guru WHERE nip = %s", (data.get('nip'),))
+        cursor.execute("SELECT id FROM data_guru WHERE nip = ?", (data.get('nip'),))
         if cursor.fetchone():
             conn.close()
             return jsonify({"success": False, "message": "NIP Guru sudah terdaftar!"})
 
         cursor.execute("""
             INSERT INTO data_guru (nip, nama, mapel, kelas_ajar, jurusan_ajar)
-            VALUES (%s, %s, %s, %s, %s)
+            VALUES (?, ?, ?, ?, ?)
         """, (
             data.get('nip'), data.get('nama'), data.get('mapel'),
             data.get('kelasAjar'), data.get('jurusanAjar')
@@ -755,6 +873,7 @@ def add_guru():
 
 # ---- API: EDIT DATA GURU ----
 @app.route('/api/guru/<nip>', methods=['PUT'])
+@login_required
 def update_guru(nip):
     data = request.get_json()
 
@@ -763,8 +882,8 @@ def update_guru(nip):
         cursor = conn.cursor()
 
         cursor.execute("""
-            UPDATE data_guru SET nama = %s, mapel = %s, kelas_ajar = %s, jurusan_ajar = %s
-            WHERE nip = %s
+            UPDATE data_guru SET nama = ?, mapel = ?, kelas_ajar = ?, jurusan_ajar = ?
+            WHERE nip = ?
         """, (
             data.get('nama'), data.get('mapel'),
             data.get('kelasAjar'), data.get('jurusanAjar'), nip
@@ -780,12 +899,13 @@ def update_guru(nip):
 
 # ---- API: HAPUS DATA GURU ----
 @app.route('/api/guru/<nip>', methods=['DELETE'])
+@login_required
 def delete_guru(nip):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        cursor.execute("DELETE FROM data_guru WHERE nip = %s", (nip,))
+        cursor.execute("DELETE FROM data_guru WHERE nip = ?", (nip,))
         conn.commit()
         conn.close()
 
@@ -796,6 +916,7 @@ def delete_guru(nip):
 
 # ---- API: AMBIL KONFIGURASI KOP & TTD ----
 @app.route('/api/config', methods=['GET'])
+@login_required
 def get_config():
     try:
         conn = get_db_connection()
@@ -814,6 +935,7 @@ def get_config():
 
 # ---- API: SIMPAN KONFIGURASI KOP & TTD ----
 @app.route('/api/config', methods=['POST'])
+@login_required
 def save_config():
     data = request.get_json()
 
@@ -829,9 +951,8 @@ def save_config():
         for key in keys_to_save:
             value = data.get(key, '')
             cursor.execute("""
-                INSERT INTO config (`key`, value) VALUES (%s, %s)
-                ON DUPLICATE KEY UPDATE value = %s
-            """, (key, value, value))
+                INSERT OR REPLACE INTO config (`key`, value) VALUES (?, ?)
+            """, (key, value))
 
         conn.commit()
         conn.close()
@@ -842,4 +963,8 @@ def save_config():
         return jsonify({"success": False, "message": str(e)})
                             
 if __name__ == '__main__':
-    app.run(debug=True, port=5000, use_reloader=False)
+    # Default-nya debug mode MATI (aman untuk production/PythonAnywhere).
+    # Kalau lagi development di laptop dan mau lihat error detail + auto-reload,
+    # jalankan dengan: FLASK_DEBUG=True python app.py
+    debug_mode = os.environ.get('FLASK_DEBUG', 'False') == 'True'
+    app.run(debug=debug_mode, port=int(os.environ.get('PORT', 5000)))
